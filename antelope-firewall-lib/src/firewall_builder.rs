@@ -33,7 +33,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
 
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use itertools::FoldWhile::{Continue, Done};
 
 lazy_static::lazy_static! {
@@ -312,9 +312,13 @@ impl AntelopeFirewall {
         let ip = self.resolve_client_ip(&parts.headers, ip);
         info!("Received Request from {} for url {}", ip, parts.uri);
 
-        // Check size hint, return 413 error if too big
-        let max = body.size_hint().upper().unwrap_or(u64::MAX);
-        if max > self.max_request_body_size {
+        // Fast-reject when the body size hint already exceeds the limit.
+        // Unknown upper bounds (such as chunked transfers or empty HTTP/2 POSTs
+        // forwarded without Content-Length) are bounded while reading below.
+        let hint = body.size_hint();
+        if hint.lower() > self.max_request_body_size
+            || matches!(hint.upper(), Some(max) if max > self.max_request_body_size)
+        {
             let mut resp = Response::new(full("Body too big"));
             *resp.status_mut() = hyper::StatusCode::PAYLOAD_TOO_LARGE;
             info!("Request from {} too large", ip);
@@ -328,9 +332,16 @@ impl AntelopeFirewall {
         ));
         let body_bytes = match parts.method {
             Method::POST => {
-                let body_bytes_result = body.collect().await;
+                let limit = usize::try_from(self.max_request_body_size).unwrap_or(usize::MAX);
+                let body_bytes_result = Limited::new(body, limit).collect().await;
                 match body_bytes_result {
                     Ok(collected) => collected.to_bytes(),
+                    Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+                        let mut resp = Response::new(full("Body too big"));
+                        *resp.status_mut() = hyper::StatusCode::PAYLOAD_TOO_LARGE;
+                        info!("Request from {} too large", ip);
+                        return Ok(resp);
+                    }
                     Err(e) => {
                         info!(
                             "Error occurred while parsing request body: {}",

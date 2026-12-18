@@ -9,8 +9,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use thiserror::Error;
+use std::future::Future;
+use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
+use tokio::task::JoinSet;
 
 use log::{debug, error as err, info, warn};
 
@@ -269,6 +272,24 @@ impl AntelopeFirewall {
         Arc::new(self)
     }
     pub async fn run(self: Arc<Self>) -> Result<(), AntelopeFirewallError> {
+        self.run_until(std::future::pending::<()>(), Duration::ZERO)
+            .await
+    }
+
+    // Serve until `shutdown` resolves, then drain. The listener closes at once,
+    // so the orchestrator's next connection goes to another replica. Each open
+    // connection gets a graceful shutdown: an idle keep-alive connection closes
+    // cleanly and a busy one finishes its current request first. The call
+    // returns when every connection has closed or `drain_timeout` has passed,
+    // whichever comes first.
+    pub async fn run_until<F>(
+        self: Arc<Self>,
+        shutdown: F,
+        drain_timeout: Duration,
+    ) -> Result<(), AntelopeFirewallError>
+    where
+        F: Future<Output = ()>,
+    {
         info!("Starting server on {}", self.socket_addr);
 
         let listener = TcpListener::bind(self.socket_addr).await.map_err(|e| {
@@ -277,27 +298,79 @@ impl AntelopeFirewall {
 
         // TODO: Start Prometheus
 
+        let (draining_tx, draining_rx) = watch::channel(false);
+        let mut connections = JoinSet::new();
+        tokio::pin!(shutdown);
+
         loop {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| AntelopeFirewallError::AcceptTCPConnectionFailed(e.to_string()))?;
+            let stream = tokio::select! {
+                _ = &mut shutdown => break,
+                // Reap finished connection tasks so the set stays small.
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => stream,
+                    // A failed accept, such as a full file table or a client
+                    // that reset during the handshake, must not end the server
+                    // and drop every open connection with it.
+                    Err(e) => {
+                        warn!("Unable to accept a TCP connection: {}", e);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                }
+            };
 
             let new_self = Arc::clone(&self);
-            tokio::task::spawn(async move {
+            let mut draining = draining_rx.clone();
+            connections.spawn(async move {
                 let address = stream
                     .peer_addr()
                     .map(|addr| addr.ip())
                     .unwrap_or(IpAddr::from([127, 0, 0, 1]));
 
-                if let Err(err) = http1::Builder::new()
-                    .serve_connection(stream, service_fn(|r| new_self.handle_request(r, address)))
-                    .await
-                {
+                let connection = http1::Builder::new()
+                    .serve_connection(stream, service_fn(|r| new_self.handle_request(r, address)));
+                tokio::pin!(connection);
+
+                // The watch guard must not live across an await, so the
+                // branch maps it to () before the drain starts.
+                let served = tokio::select! {
+                    result = connection.as_mut() => Some(result),
+                    _ = async { let _ = draining.wait_for(|d| *d).await; } => None,
+                };
+                let result = match served {
+                    Some(result) => result,
+                    None => {
+                        connection.as_mut().graceful_shutdown();
+                        connection.as_mut().await
+                    }
+                };
+                if let Err(err) = result {
                     err!("Error serving connection: {:?}", err);
                 }
             });
         }
+
+        drop(listener);
+        let open = connections.len();
+        info!("Shutdown requested, draining {} open connections", open);
+        let _ = draining_tx.send(true);
+
+        let drained = tokio::time::timeout(drain_timeout, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            warn!(
+                "Drain timeout of {:?} passed with {} connections still open",
+                drain_timeout,
+                connections.len()
+            );
+            connections.abort_all();
+        } else {
+            info!("All connections drained");
+        }
+        Ok(())
     }
 
     async fn handle_request(

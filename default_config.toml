@@ -218,6 +218,12 @@ weight = 1
 # /v1/chain/get_accounts_by_authorizers
 # /v1/chain/get_transaction_status
 # /v1/chain/get_producer_schedule
+# /v1/chain/get_code_hash
+# /v1/chain/get_raw_block
+# /v1/chain/get_block_header
+# /v1/chain/get_transaction_id
+# /v1/chain/get_consensus_parameters
+# /v1/chain/get_finalizer_info
 #
 
 # pinnable: Boolean

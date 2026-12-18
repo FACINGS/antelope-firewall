@@ -188,7 +188,13 @@ lazy_static::lazy_static! {
         "/v1/chain/get_activated_protocol_features".into(),
         "/v1/chain/get_accounts_by_authorizers".into(),
         "/v1/chain/get_transaction_status".into(),
-        "/v1/chain/get_producer_schedule".into()
+        "/v1/chain/get_producer_schedule".into(),
+        "/v1/chain/get_code_hash".into(),
+        "/v1/chain/get_raw_block".into(),
+        "/v1/chain/get_block_header".into(),
+        "/v1/chain/get_transaction_id".into(),
+        "/v1/chain/get_consensus_parameters".into(),
+        "/v1/chain/get_finalizer_info".into()
     ]);
 
     pub static ref PUSH_NODES: RwLock<HashSet<NodeEntry>> = RwLock::new(HashSet::new());
@@ -656,6 +662,23 @@ mod tests {
 #[cfg(test)]
 mod node_tests {
     use super::*;
+
+    // Read endpoints of the nodeos chain_api_plugin. The filter blocks any
+    // path outside GET_ENDPOINTS and PUSH_ENDPOINTS with a 403, so a missing
+    // entry closes the endpoint for every client.
+    #[test]
+    fn get_endpoints_cover_the_chain_api_reads() {
+        for path in [
+            "/v1/chain/get_code_hash",
+            "/v1/chain/get_raw_block",
+            "/v1/chain/get_block_header",
+            "/v1/chain/get_transaction_id",
+            "/v1/chain/get_consensus_parameters",
+            "/v1/chain/get_finalizer_info",
+        ] {
+            assert!(GET_ENDPOINTS.contains(path), "{path} is not a GET endpoint");
+        }
+    }
 
     #[test]
     fn rejects_two_entries_for_one_origin() {

@@ -5,12 +5,12 @@ use rand::distributions::WeightedIndex;
 use rand::prelude::Distribution;
 use reqwest::Url;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use thiserror::Error;
-use std::future::Future;
 use std::time::Duration;
+use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinSet;
@@ -102,6 +102,37 @@ const MAX_PIN_KEYS: usize = 10_000;
 // Response header naming the upstream that answered.
 const UPSTREAM_HEADER: &str = "X-Antelope-Upstream";
 const EXPOSE_HEADERS: &str = "Access-Control-Expose-Headers";
+
+// Headers a reverse proxy adds to describe the client or the hop before it. An
+// upstream has no use for them, a third-party one learns the client address
+// from them, and one behind a CDN can refuse a request that carries them.
+// CDN-Loop stays: it holds no address, and a CDN needs it to stop a loop.
+const PROXY_HEADERS: [&str; 17] = [
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "cf-pseudo-ipv4",
+    "cf-ray",
+    "cf-ipcountry",
+    "cf-visitor",
+    "cf-worker",
+    "true-client-ip",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "x-original-forwarded-for",
+    "forwarded",
+    "x-envoy-external-address",
+];
+
+// Remove the proxy headers and the configured client address header.
+fn remove_proxy_headers(headers: &mut hyper::HeaderMap, client_ip_header: Option<&str>) {
+    for name in PROXY_HEADERS.into_iter().chain(client_ip_header) {
+        headers.remove(name);
+    }
+}
 
 // Two urls address the same node when the scheme, the host and the port match.
 fn same_origin(chosen: &Url, answered: &Url) -> bool {
@@ -655,7 +686,7 @@ impl AntelopeFirewall {
 
         // Send the request
         let mut headers = parts.headers;
-        //headers.insert("X-Forwarded-For", ip.to_string().parse().unwrap());
+        remove_proxy_headers(&mut headers, self.client_ip_header.as_deref());
         if let Some(host) = url.host_str() {
             headers.insert("Host", host.parse().unwrap());
         }

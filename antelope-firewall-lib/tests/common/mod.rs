@@ -6,8 +6,10 @@
 
 use antelope_firewall_lib::config::{from_config, Config};
 use chrono::Utc;
+use http_body_util::Full;
+use hyper::{body::Bytes, server::conn::http1, service::service_fn};
 use reqwest::Client;
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
 
 // A config with an empty push list, one rate limiter, and the caller's get nodes.
 pub fn config_toml(
@@ -163,4 +165,88 @@ pub fn expose_header(response: &reqwest::Response) -> Option<String> {
         .headers()
         .get("access-control-expose-headers")
         .map(|value| value.to_str().expect("header not text").to_string())
+}
+
+// Every header the firewall removes whatever the config says. A request that
+// came through a reverse proxy carries some of them.
+pub const PROXY_HEADERS: [(&str, &str); 17] = [
+    ("cf-connecting-ip", "203.0.113.7"),
+    ("cf-connecting-ipv6", "2001:db8::7"),
+    ("cf-pseudo-ipv4", "203.0.113.7"),
+    ("cf-ray", "0000000000000000-AAA"),
+    ("cf-ipcountry", "XX"),
+    ("cf-visitor", "{\"scheme\":\"https\"}"),
+    ("cf-worker", "example.com"),
+    ("true-client-ip", "203.0.113.7"),
+    ("x-forwarded-for", "203.0.113.7"),
+    ("x-forwarded-host", "example.com"),
+    ("x-forwarded-proto", "https"),
+    ("x-real-ip", "203.0.113.7"),
+    ("x-client-ip", "203.0.113.7"),
+    ("x-cluster-client-ip", "203.0.113.7"),
+    ("x-original-forwarded-for", "203.0.113.7"),
+    ("forwarded", "for=203.0.113.7"),
+    ("x-envoy-external-address", "203.0.113.7"),
+];
+
+// A header no fixed list can know, named by client_ip_header in the tests.
+pub const CONFIGURED_HEADER: &str = "x-example-client";
+
+// An upstream that answers 403 to a request with a proxy header or the
+// configured header, as a node behind a CDN does. Returns its host and port.
+pub async fn start_strict_upstream() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("unable to bind the upstream");
+    let host = listener.local_addr().expect("no address").to_string();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept failed");
+            tokio::spawn(http1::Builder::new().serve_connection(stream, service_fn(strict_answer)));
+        }
+    });
+    host
+}
+
+async fn strict_answer(
+    request: hyper::Request<hyper::body::Incoming>,
+) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
+    let headers = request.headers();
+    let refused: Vec<&str> = PROXY_HEADERS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain([CONFIGURED_HEADER])
+        .filter(|name| headers.contains_key(*name))
+        .collect();
+    let kept = headers.get("x-example-kept").and_then(|v| v.to_str().ok());
+    let body = serde_json::json!({ "refused": refused, "kept": kept }).to_string();
+    let status = if refused.is_empty() { 200 } else { 403 };
+    Ok(hyper::Response::builder()
+        .status(status)
+        .body(Full::new(Bytes::from(body)))
+        .expect("invalid response"))
+}
+
+// Send each header on its own, then all of them together, and expect the strict
+// upstream to accept every request and to see the unrelated header.
+pub async fn assert_proxy_headers_removed(port: u16, path: &str) {
+    let mut cases: Vec<Vec<(&str, &str)>> = PROXY_HEADERS.iter().map(|h| vec![*h]).collect();
+    cases.push(vec![(CONFIGURED_HEADER, "203.0.113.7")]);
+    cases.push(cases.concat());
+
+    for case in cases {
+        let mut request = Client::new()
+            .post(format!("http://127.0.0.1:{}{}", port, path))
+            .header("x-example-kept", "yes")
+            .body("{}");
+        for (name, value) in &case {
+            // Two values, because a proxy chain can repeat a header.
+            request = request.header(*name, *value).header(*name, *value);
+        }
+        let response = request.send().await.expect("error sending request");
+        let status = response.status();
+        let body = response.text().await.expect("no body");
+        assert_eq!(status, 200, "sent {:?}, upstream answered {}", case, body);
+        assert_eq!(body, "{\"kept\":\"yes\",\"refused\":[]}");
+    }
 }

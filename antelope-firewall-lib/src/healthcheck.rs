@@ -8,6 +8,9 @@ use tokio::sync::RwLock;
 
 use log::{error as err, info};
 
+// Covers the connection, the headers and the body of one check.
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Debug)]
 pub struct HealthChecker {
     nodes: Vec<Url>,
@@ -35,36 +38,37 @@ impl HealthChecker {
             }
         }
 
-        let checker_clone = Arc::clone(&checker);
-        tokio::task::spawn(async move {
-            let client = reqwest::Client::new();
-            loop {
-                for node_url in &checker_clone.nodes {
-                    let get_info_url = format!("{}v1/chain/get_info", node_url);
+        let client = reqwest::Client::builder()
+            .timeout(CHECK_TIMEOUT)
+            .build()
+            .expect("the health check client has a valid configuration");
+        // Each node has its own task, so a slow node cannot delay the check of another one.
+        for node_url in checker.nodes.clone() {
+            let checker = Arc::clone(&checker);
+            let client = client.clone();
+            tokio::task::spawn(async move {
+                let get_info_url = format!("{}v1/chain/get_info", node_url);
+                loop {
                     let node_res = client.post(get_info_url.clone()).send().await;
-
-                    let mut get_info_response = checker_clone.healthy_map.write().await;
-                    let healthy = categorize_response_healthy(node_res, grace_period).await;
-                    match healthy {
-                        Ok(_) => {
-                            get_info_response.insert(node_url.clone(), true);
-                            drop(get_info_response);
-                            info!("Healthcheck on node at {} succeeded", get_info_url);
-                        }
-                        Err(e) => {
-                            get_info_response.insert(node_url.clone(), false);
-                            drop(get_info_response);
-                            err!(
-                                "Healthcheck on node at {} failed with error: {}",
-                                get_info_url,
-                                e
-                            );
-                        }
+                    // Reads the body before the lock, because every request waits for the lock.
+                    let result = categorize_response_healthy(node_res, grace_period).await;
+                    checker
+                        .healthy_map
+                        .write()
+                        .await
+                        .insert(node_url.clone(), result.is_ok());
+                    match result {
+                        Ok(_) => info!("Healthcheck on node at {} succeeded", get_info_url),
+                        Err(e) => err!(
+                            "Healthcheck on node at {} failed with error: {}",
+                            get_info_url,
+                            e
+                        ),
                     }
+                    tokio::time::sleep(checker.duration.to_std().unwrap()).await;
                 }
-                tokio::time::sleep(checker_clone.duration.to_std().unwrap()).await;
-            }
-        });
+            });
+        }
         checker
     }
 
@@ -125,34 +129,32 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    // Polls in real time, because the answers of the test nodes come from real sockets.
+    async fn wait_for_health(checker: &HealthChecker, url: &Url, healthy: bool) {
+        let limit = CHECK_TIMEOUT + std::time::Duration::from_secs(5);
+        tokio::time::timeout(limit, async {
+            while checker.is_healthy(url).await != healthy {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the node did not reach the expected health in time");
+    }
+
+    #[tokio::test]
     async fn parses_response() {
-        let current_time = chrono::Utc::now();
-
         let mut server = mockito::Server::new_async().await;
-        server
-            .mock("POST", "/v1/chain/get_info")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(format!(
-                "{{\"head_block_time\":\"{}\"}}",
-                current_time.format("%Y-%m-%dT%H:%M:%S.%f")
-            ))
-            .create();
-        let url = Url::parse(format!("http://{}/", server.host_with_port()).as_str())
-            .expect("Invalid url");
-
-        let healthchecker = HealthChecker::start(
-            Vec::from([url.clone()]),
+        let url = healthy_node(&mut server).await;
+        let checker = HealthChecker::start(
+            vec![url.clone()],
+            Duration::milliseconds(100),
             Duration::seconds(5),
-            Duration::seconds(1),
         )
         .await;
+        checker.healthy_map.write().await.insert(url.clone(), false);
 
-        for _ in 0..1000 {
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-        }
-        let result = healthchecker
+        wait_for_health(&checker, &url, true).await;
+        let result = checker
             .filter_healthy_urls(HashSet::from([entry(url, 4)]))
             .await;
         assert_eq!(result.len(), 1);
@@ -335,5 +337,78 @@ mod tests {
             }
         }
         panic!("Never removed item");
+    }
+
+    // Accepts connections, sends the given bytes, and keeps each connection open.
+    async fn stalled_node(sent: &'static [u8]) -> Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut socket, sent)
+                    .await
+                    .unwrap();
+                open.push(socket);
+            }
+        });
+        url
+    }
+
+    async fn healthy_node(server: &mut mockito::ServerGuard) -> Url {
+        server
+            .mock("POST", "/v1/chain/get_info")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(|_| {
+                format!(
+                    "{{\"head_block_time\":\"{}\"}}",
+                    Utc::now().format("%Y-%m-%dT%H:%M:%S.%f")
+                )
+                .into()
+            })
+            .create_async()
+            .await;
+        Url::parse(&format!("http://{}/", server.host_with_port())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_node_that_never_answers_becomes_unhealthy() {
+        let silent = stalled_node(b"").await;
+        let checker = HealthChecker::start(
+            vec![silent.clone()],
+            Duration::seconds(1),
+            Duration::seconds(5),
+        )
+        .await;
+
+        wait_for_health(&checker, &silent, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_node_delays_no_other_check_and_no_request() {
+        let stalled = stalled_node(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{").await;
+        let mut server = mockito::Server::new_async().await;
+        let recovered = healthy_node(&mut server).await;
+        let checker = HealthChecker::start(
+            vec![stalled, recovered.clone()],
+            Duration::milliseconds(100),
+            Duration::seconds(5),
+        )
+        .await;
+        checker
+            .healthy_map
+            .write()
+            .await
+            .insert(recovered.clone(), false);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !checker.is_healthy(&recovered).await {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(result.is_ok());
     }
 }

@@ -83,6 +83,8 @@ weight = 1
 
 This will result in having the firewall proxy "read" requests to three urls, and "write" requests to one url. A full list of which requests are "read" or "write" is included in the comments of `default_config.toml`. You will very likely need to edit this based on your setup. For example, if you wanted to add another url that can be used as a proxy, simply duplicate the first `[[push_nodes]]` section and edit the respective entries. Weight corresponds to how much a node will be favored when it comes to selecting a destination for a request. Two pinnable entries of the same list cannot share a name, and no url can appear twice in one list; a name may appear in both lists, which is how one node serves reads and writes.
 
+The firewall removes the header named by `client_ip_header` and the common proxy headers, such as `CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP` and `Forwarded`, before it sends a request to a node. A node therefore never receives the client address from these headers, and rate limits and `block_ips` still use it.
+
 ### Upstream affinity
 
 Every response to a read endpoint from a pinnable node carries the header `X-Antelope-Upstream: <name>`, where the name is the node's `name` from `get_nodes`. The response also lists that header in `Access-Control-Expose-Headers`, so a browser can read it cross-origin. A client that wants the same node again sends `?upstream=<name>` on its next read request, and the firewall routes to that node when the name matches a node that accepts the path, is pinnable, and the health checker currently marks healthy. A name that matches nothing eligible is not an error: the request takes the routing mode and the response names the node that answered it.

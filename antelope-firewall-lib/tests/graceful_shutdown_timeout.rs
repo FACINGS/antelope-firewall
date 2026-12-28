@@ -13,7 +13,9 @@ const PORT: u16 = 3132;
 #[tokio::test]
 async fn shutdown_stops_waiting_at_the_drain_timeout() {
     // An upstream that reads the request and never answers.
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
     let upstream = listener.local_addr().expect("upstream address").to_string();
     tokio::spawn(async move {
         let mut held = Vec::new();
@@ -32,7 +34,10 @@ async fn shutdown_stops_waiting_at_the_drain_timeout() {
         &get_node("a", &upstream, None),
     ))
     .expect("test config contains an error");
-    let firewall = from_config(config).await.expect("test config unable to build").build();
+    let firewall = from_config(config)
+        .await
+        .expect("test config unable to build")
+        .build();
 
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {

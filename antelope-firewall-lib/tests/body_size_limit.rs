@@ -26,7 +26,11 @@ async fn send_raw(request: &str) -> (u16, String) {
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .expect("missing HTTP status line");
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").to_string();
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("")
+        .to_string();
     (status, body)
 }
 
@@ -72,7 +76,11 @@ async fn handles_chunked_and_fixed_length_body_limits() {
         oversized
     );
     let (status, body) = send_raw(&chunked_oversized).await;
-    assert_eq!(status, 413, "oversized chunked POST should return 413, got: {}", body);
+    assert_eq!(
+        status, 413,
+        "oversized chunked POST should return 413, got: {}",
+        body
+    );
     assert_eq!(body, "Body too big");
 
     // 4. Oversized Content-Length POST still fast-rejects with 413.
@@ -82,6 +90,10 @@ async fn handles_chunked_and_fixed_length_body_limits() {
         oversized
     );
     let (status, body) = send_raw(&fixed_oversized).await;
-    assert_eq!(status, 413, "oversized Content-Length POST should return 413, got: {}", body);
+    assert_eq!(
+        status, 413,
+        "oversized Content-Length POST should return 413, got: {}",
+        body
+    );
     assert_eq!(body, "Body too big");
 }

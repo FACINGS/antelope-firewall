@@ -11,7 +11,9 @@ const PORT: u16 = 3131;
 
 // An upstream that reads one request per connection and answers after `delay`.
 async fn slow_upstream(delay: Duration) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
     let address = listener.local_addr().expect("upstream address").to_string();
     tokio::spawn(async move {
         loop {
@@ -73,7 +75,10 @@ async fn shutdown_drains_in_flight_requests_and_stops_accepting() {
         &get_node("a", &upstream, None),
     ))
     .expect("test config contains an error");
-    let firewall = from_config(config).await.expect("test config unable to build").build();
+    let firewall = from_config(config)
+        .await
+        .expect("test config unable to build")
+        .build();
 
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -90,14 +95,19 @@ async fn shutdown_drains_in_flight_requests_and_stops_accepting() {
 
     // A keep-alive connection that served one request and now sits idle, as
     // a proxy's pooled upstream connection does.
-    let mut idle = TcpStream::connect(("127.0.0.1", PORT)).await.expect("connect");
+    let mut idle = TcpStream::connect(("127.0.0.1", PORT))
+        .await
+        .expect("connect");
     idle.write_all(
         b"POST /v1/chain/get_info HTTP/1.1\r\nhost: firewall\r\ncontent-length: 2\r\n\r\n{}",
     )
     .await
     .expect("write keep-alive request");
     let first = read_one_response(&mut idle).await;
-    assert!(first.starts_with("HTTP/1.1 200"), "keep-alive request failed: {first}");
+    assert!(
+        first.starts_with("HTTP/1.1 200"),
+        "keep-alive request failed: {first}"
+    );
 
     let in_flight = tokio::spawn(post(PORT, "/v1/chain/get_info"));
     tokio::time::sleep(Duration::from_millis(300)).await;
